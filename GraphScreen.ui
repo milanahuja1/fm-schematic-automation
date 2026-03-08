@@ -85,6 +85,16 @@ QLabel {
    <property name="frameShadow">
     <enum>QFrame::Shadow::Raised</enum>
    </property>
+   <widget class="QPlainTextEdit" name="plainTextEdit">
+    <property name="geometry">
+     <rect>
+      <x>430</x>
+      <y>320</y>
+      <width>104</width>
+      <height>71</height>
+     </rect>
+    </property>
+   </widget>
   </widget>
  </widget>
  <resources/>

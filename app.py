@@ -87,7 +87,9 @@ class AppManager:
             if not path:
                 return None  # user cancelled
 
+
         with open(path, "rb") as f:
+
             payload = pickle.load(f)
 
         print(f"[DEBUG] Loaded state from: {path}")

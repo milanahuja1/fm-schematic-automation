@@ -26,7 +26,7 @@ class NetworkGenerator:
                 reader.fieldnames = [name.strip() if name else name for name in reader.fieldnames]
 
             for row in reader:
-                nodeID = row["Node ID"]
+                nodeID = str(row["Node ID"]).strip()
                 nodeType = row["Node type"]
 
                 # Optional coordinates

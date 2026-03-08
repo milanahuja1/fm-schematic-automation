@@ -23,7 +23,6 @@ CONDUIT_COLOURS = {
     "orifice":      QColor("#bcbd22"),
 }
 
-
 class NetworkDrawer:
 
     # ------------------------------------------------------------------
@@ -46,7 +45,71 @@ class NetworkDrawer:
             }
         compressed: if True, collapse manhole chains so only monitors and
                     non-manhole structures are shown.
-        """
+       You are generating a schematic of a sewer network containing flow monitors, manholes, and outfalls. The diagram must preserve the true hydraulic topology of the network, not just approximate visual connections between monitors.
+
+A key principle is that flow monitors sit on pipes and are not junction nodes unless they physically coincide with a manhole where pipes meet. The schematic must therefore represent the actual nodes where branching or merging occurs.
+
+Two common mistakes must be avoided.
+
+⸻
+
+First issue: missing intermediate manholes between monitors
+
+In some cases, an outfall or branch connection occurs at a manhole located between two monitors. If this happens, the schematic must explicitly include that intermediate manhole and draw the branch from that node.
+
+For example, consider the following real relationship:
+
+FM18 connects downstream to manhole SE44573906.
+From that manhole, the main flow continues downstream to FM17.
+The outfall SE44574901 also branches from that same manhole.
+
+The true topology is therefore:
+
+FM18 → SE44573906 → FM17
+and
+SE44573906 → SE44574901
+
+The incorrect representation would be:
+
+FM18 → FM17
+FM18 → SE44574901
+
+This incorrect version falsely implies that the outfall is a separate downstream path from FM18. In reality, the outfall branches from the intermediate manhole between the monitors. The schematic must therefore insert that manhole node before drawing the branch.
+
+⸻
+
+Second issue: incorrectly routing flow through a monitor when branches merge later downstream
+
+Another common mistake is when two upstream branches that merge later downstream are incorrectly drawn as if one branch flows directly into a monitor.
+
+For example, the generator may show:
+
+SE47562004 → FM02 → downstream
+
+This implies that the flow from SE47562004 passes through FM02.
+
+However, the real network structure is that FM02 and SE47562004 are separate upstream branches that remain independent until they merge at a downstream junction.
+
+The correct conceptual structure is:
+
+FM02 → downstream node → …
+SE47562004 → downstream node → …
+
+where both branches eventually merge at the same downstream junction.
+
+Visually, the structure should resemble two parallel upstream branches that meet later, rather than one branch flowing through the monitor.
+
+⸻
+
+To ensure the schematic represents the network correctly, follow these rules:
+	1.	Treat flow monitors as points along pipes, not as junction nodes.
+	2.	Only connect two assets directly if they share the same immediate upstream or downstream node.
+	3.	If a branch (such as an outfall) occurs between two monitors, insert the manhole where the branch occurs and draw the branch from that node.
+	4.	If two branches merge later downstream, insert the correct downstream junction node where they combine. Do not route one branch through the other monitor.
+	5.	Preserve the true upstream and downstream order of assets so the schematic reflects the real hydraulic connectivity.
+
+The goal is that the schematic accurately represents where branches occur and where flows merge, rather than collapsing independent paths or skipping intermediate nodes.
+ """
         # Split pipes and insert monitor nodes before anything else so that
         # compression and layout both see monitors as first-class nodes.
         conduits, nodes, inserted_manholes = NetworkDrawer._insertMonitorNodes(
@@ -80,70 +143,140 @@ class NetworkDrawer:
     @staticmethod
     def _insertMonitorNodes(conduits, nodes, monitorInformation):
         """
-        For every entry in monitorInformation, replace the associated manhole
-        node with a flowmonitor node at the same world position.  All conduits
-        that previously referenced the manhole (both inflows and outflows) are
-        re-wired to reference the monitor instead, so the monitor inherits the
-        manhole's full set of connections.
+        For every entry in monitorInformation that has a valid ``link`` field:
+          - Keep the associated manhole node unchanged in the graph.
+          - Split the specified conduit by inserting the monitor node between
+            its two endpoints:  upstream → monitor → downstream.
+          - All other conduits that touch the manhole are left untouched, so
+            the manhole remains a proper junction.
 
-        This means a confluence manhole (multiple inflows) becomes a confluence
-        monitor — all upstream streams flow directly into the monitor node,
-        which is correct: the monitor IS the measurement point where those
-        streams combine.
+        For entries without a valid/found link, the legacy fallback is used:
+        the manhole is replaced entirely by the monitor node and all conduits
+        that referenced the manhole are re-wired to the monitor.
 
-            Monitor_A ──┐
-                        ├──► Monitor_B ──► downstream
-            other_MH  ──┘
+        Preserving the manhole fixes two classes of error that arose from the
+        old wholesale-replacement approach:
 
-        Self-loop edges and duplicate edges produced by the substitution are
-        silently dropped.
+        1. A branching junction between two monitors was collapsed, causing
+           branches to appear to originate from the wrong node.
+           (FM18 → SE44573906 → FM17  and  SE44573906 → outfall, not
+            FM18 → FM17  and  FM18 → outfall)
+
+        2. A pump or other branch that fed into a junction manhole was
+           re-wired to flow *through* a monitor that happened to be on a
+           different incoming pipe to that junction.
+           (FM02 → junction  and  SE47562004 → junction, not
+            SE47562004 → FM02)
 
         Returns:
-            (modified_conduits, modified_nodes, replaced_manholes)
-            where replaced_manholes is the set of str manhole IDs that were
-            removed (used to suppress the legacy type-override in
-            _resolveNodeType).
+            (modified_conduits, modified_nodes, handled_manholes)
+            handled_manholes is the set of str manhole IDs that were
+            successfully handled (used to suppress the legacy type-override
+            in _resolveNodeType).
         """
         if not monitorInformation:
             return conduits, nodes, set()
 
-        modified_nodes    = dict(nodes)
-        replaced_manholes = set()
-        manhole_to_monitor = {}   # str(manhole_id) -> monitor_id
+        modified_nodes   = dict(nodes)
+        handled_manholes = set()          # suppresses flowmonitor override
+
+        # Build lookup: conduit_id -> conduit dict
+        conduit_by_id = {}
+        for c in conduits:
+            cid = str(c.get("id", "")).strip()
+            if cid:
+                conduit_by_id[cid] = c
+
+        split_conduit_ids = set()    # IDs of conduits replaced by split segments
+        extra_conduits    = []       # new segment pairs produced by splits
+        manhole_to_monitor = {}      # fallback only: manhole_str -> monitor_id
 
         for manhole_id, info in monitorInformation.items():
             manhole_str = str(manhole_id)
             monitor_id  = str(info.get("monitorName", "") or f"monitor_{manhole_id}").strip()
-
-            manhole_key  = next((k for k in nodes if str(k) == manhole_str), None)
-            manhole_data = nodes.get(manhole_key, {}) if manhole_key is not None else {}
+            link_id     = str(info.get("link", "")).strip()
 
             note = info.get("note", "").strip()
             tooltip_parts = [f"Manhole: {manhole_id}"]
             if note:
                 tooltip_parts.append(f"Note: {note}")
 
-            # Place the monitor at the manhole's world position
-            modified_nodes[monitor_id] = {
-                "type":    "flowmonitor",
-                "x":       manhole_data.get("x", 0.0),
-                "y":       manhole_data.get("y", 0.0),
-                "tooltip": "\n".join(tooltip_parts),
-            }
+            monitored_conduit = conduit_by_id.get(link_id) if link_id else None
 
-            # Remove the manhole — the monitor takes its place entirely
-            if manhole_key is not None:
-                modified_nodes.pop(manhole_key, None)
+            if monitored_conduit:
+                # ── Split-conduit path ─────────────────────────────────────
+                # The monitor sits on one specific conduit; keep the manhole.
+                split_conduit_ids.add(link_id)
 
-            replaced_manholes.add(manhole_str)
-            manhole_to_monitor[manhole_str] = monitor_id
+                up_node = str(monitored_conduit.get("upstream",   "")).strip()
+                ds_node = str(monitored_conduit.get("downstream", "")).strip()
 
-        # Re-wire every conduit that referenced a manhole to reference its monitor
+                # Use the physical manhole position for the monitor node.
+                manhole_key = next((k for k in nodes if str(k) == manhole_str), None)
+                if manhole_key is not None:
+                    mh_data   = nodes[manhole_key]
+                    monitor_x = mh_data.get("x", 0.0)
+                    monitor_y = mh_data.get("y", 0.0)
+                else:
+                    # No matching manhole entry: use midpoint of the conduit.
+                    up_data   = nodes.get(up_node, nodes.get(str(up_node), {}))
+                    ds_data   = nodes.get(ds_node, nodes.get(str(ds_node), {}))
+                    monitor_x = (up_data.get("x", 0.0) + ds_data.get("x", 0.0)) / 2.0
+                    monitor_y = (up_data.get("y", 0.0) + ds_data.get("y", 0.0)) / 2.0
+
+                modified_nodes[monitor_id] = {
+                    "type":    "flowmonitor",
+                    "x":       monitor_x,
+                    "y":       monitor_y,
+                    "tooltip": "\n".join(tooltip_parts),
+                }
+
+                # Replace the one conduit with two segments through the monitor.
+                extra_conduits.append({
+                    **monitored_conduit,
+                    "id":         f"{link_id}_a",
+                    "upstream":   up_node,
+                    "downstream": monitor_id,
+                })
+                extra_conduits.append({
+                    **monitored_conduit,
+                    "id":         f"{link_id}_b",
+                    "upstream":   monitor_id,
+                    "downstream": ds_node,
+                })
+
+                handled_manholes.add(manhole_str)
+
+            else:
+                # ── Fallback: replace the manhole with the monitor ─────────
+                manhole_key  = next((k for k in nodes if str(k) == manhole_str), None)
+                manhole_data = nodes.get(manhole_key, {}) if manhole_key is not None else {}
+
+                modified_nodes[monitor_id] = {
+                    "type":    "flowmonitor",
+                    "x":       manhole_data.get("x", 0.0),
+                    "y":       manhole_data.get("y", 0.0),
+                    "tooltip": "\n".join(tooltip_parts),
+                }
+
+                if manhole_key is not None:
+                    modified_nodes.pop(manhole_key, None)
+
+                handled_manholes.add(manhole_str)
+                manhole_to_monitor[manhole_str] = monitor_id
+
+        # ── Rebuild conduit list ───────────────────────────────────────────
         modified_conduits = []
         seen_edges = set()
 
         for c in conduits:
             c = dict(c)
+            cid = str(c.get("id", "")).strip()
+
+            if cid in split_conduit_ids:
+                continue  # replaced by the two segments in extra_conduits
+
+            # Apply fallback re-wiring only for manholes that were replaced.
             up_str = manhole_to_monitor.get(str(c.get("upstream",   "")).strip(),
                                             str(c.get("upstream",   "")).strip())
             ds_str = manhole_to_monitor.get(str(c.get("downstream", "")).strip(),
@@ -151,19 +284,26 @@ class NetworkDrawer:
             c["upstream"]   = up_str
             c["downstream"] = ds_str
 
-            # Drop self-loops (both ends resolved to the same monitor)
             if up_str == ds_str:
                 continue
 
-            # Drop duplicates
             key = (up_str, ds_str)
             if key in seen_edges:
                 continue
             seen_edges.add(key)
-
             modified_conduits.append(c)
 
-        return modified_conduits, modified_nodes, replaced_manholes
+        for nc in extra_conduits:
+            up_str = str(nc.get("upstream",   "")).strip()
+            ds_str = str(nc.get("downstream", "")).strip()
+            if up_str == ds_str:
+                continue
+            key = (up_str, ds_str)
+            if key not in seen_edges:
+                seen_edges.add(key)
+                modified_conduits.append(nc)
+
+        return modified_conduits, modified_nodes, handled_manholes
 
     # ------------------------------------------------------------------
     # Graph construction
@@ -178,6 +318,18 @@ class NetworkDrawer:
             ds = str(c.get("downstream", "")).strip()
             if up and ds:
                 G.add_edge(up, ds)
+        return G
+
+    @staticmethod
+    def _buildGraphFiltered(conduits, include_types):
+        """Return a directed graph built only from links whose type is in include_types."""
+        G = nx.DiGraph()
+        for c in (conduits or []):
+            if str(c.get("type", "")).strip().lower() in include_types:
+                up = str(c.get("upstream",   "")).strip()
+                ds = str(c.get("downstream", "")).strip()
+                if up and ds:
+                    G.add_edge(up, ds)
         return G
 
     @staticmethod
@@ -538,16 +690,140 @@ class NetworkDrawer:
     @staticmethod
     def _compressToMonitors(conduits, nodes, monitors):
         """
-        Collapse the full network down to only monitor nodes and non-manhole
-        structures. Chains of plain manholes are replaced with a direct edge.
-        Nodes with no path to or from any monitor are dropped entirely.
+        Collapse the full network to a minimal schematic.
+
+        Nodes that are always kept:
+          - Flow monitors, outfalls, storages (by type)
+          - Conduit-network manholes that genuinely branch or merge
+            (in_degree > 1 or out_degree > 1 in the conduit-only graph)
+          - Conduit-network manholes that are the entry point of a
+            non-conduit branch (screen / weir chain) that leads to an
+            outfall, storage, or monitor — e.g. a CSO entry manhole.
+
+        Everything else is collapsed:
+          - Straight-pipe manholes (in=1, out=1 in conduit graph)
+          - Inline throttle nodes (orifice/sluice chains that re-merge
+            with the main conduit rather than leading to an outfall)
+          - Virtual routing nodes (MOD1/MOD2 etc.)
+
+        BFS for edge-tracing uses the full graph so that non-conduit chains
+        (screen→orifice→weir→outfall) are traversed and collapsed into a
+        single direct edge (e.g. junction_manhole → outfall).
+
         Returns (compressed_conduits, compressed_nodes).
         """
-        G          = NetworkDrawer._buildGraph(conduits)
-        monitor_ids = {str(k) for k in (monitors or {})}
-        important  = {n for n in G.nodes if NetworkDrawer._isImportant(n, nodes, monitor_ids)}
+        _plain_conduit = {"conduits", "conduit", ""}
+
+        # Full graph — all link types — used for BFS path-tracing only.
+        G = NetworkDrawer._buildGraph(conduits)
+
+        # Conduit-only graph and its node set.
+        # Virtual routing nodes (MOD1/MOD2) that only appear inside
+        # non-conduit chains are absent from conduit_node_set and therefore
+        # never eligible as junctions.
+        G_conduit = NetworkDrawer._buildGraphFiltered(conduits, _plain_conduit)
+        conduit_node_set = set(G_conduit.nodes)
+
+        # ── Branch-junction detection via reachability ────────────────────
+        # We need to keep any conduit-network manhole N that is a genuine
+        # divergence point — i.e. two or more of its outgoing paths (in the
+        # full graph) lead to *different* downstream important nodes
+        # (flowmonitors, outfalls, storages).
+        #
+        # Example — SE44573906 must be kept:
+        #   path 1:  SE44573906 → … → FM17          (reaches FM17)
+        #   path 2:  SE44573906 → screen → … → outfall (reaches outfall)
+        #   → different downstream important sets → branch junction ✓
+        #
+        # Example — SE46552504 must be collapsed (inline throttle):
+        #   path 1:  SE46552504 → conduit → SE46553401 → … → FM05
+        #   path 2:  SE46552504 → orifice → MOD → SE46553401 → … → FM05
+        #   → same downstream important set → NOT a branch junction ✓
+        #
+        # Algorithm:
+        #   1. Identify pre_important nodes (flowmonitor, outfall, storage).
+        #   2. Backward BFS from each pre_important node through the full
+        #      graph to find every node that can reach it.  Build a mapping
+        #      node → frozenset(pre_important nodes reachable from it).
+        #   3. N is a branch junction iff it has ≥ 2 successors whose
+        #      reachable sets differ.
+
+        pre_important = {
+            n for n in G.nodes
+            if str((nodes.get(n) or nodes.get(str(n), {})).get("type", ""))
+               .strip().lower() in ("flowmonitor", "outfall", "storage")
+        }
+
+        # node_reaches[n] = set of pre_important nodes reachable from n
+        node_reaches: dict = {}
+        for p in pre_important:
+            bfs_q = deque([p])
+            visited_p = {p}
+            while bfs_q:
+                cur = bfs_q.popleft()
+                node_reaches.setdefault(cur, set()).add(p)
+                for pred in G.predecessors(cur):
+                    if pred not in visited_p:
+                        visited_p.add(pred)
+                        bfs_q.append(pred)
+
+        # Conduit-network nodes whose successors diverge to different
+        # important destinations.
+        full_branch_junctions: set = set()
+        for n in conduit_node_set:
+            succs = list(G.successors(n))
+            if len(succs) < 2:
+                continue
+            ref = frozenset(node_reaches.get(succs[0], ()))
+            for s in succs[1:]:
+                if frozenset(node_reaches.get(s, ())) != ref:
+                    full_branch_junctions.add(n)
+                    break
+
+        # ── Build important set and compress ─────────────────────────────
+        important = {
+            n for n in G.nodes
+            if NetworkDrawer._isImportant(
+                n, nodes, G_conduit, conduit_node_set, full_branch_junctions
+            )
+        }
+
+        # node_reaches[n] = set of pre_important nodes reachable from n
+        node_reaches: dict = {}
+        for p in pre_important:
+            bfs_q = deque([p])
+            visited_p = {p}
+            while bfs_q:
+                cur = bfs_q.popleft()
+                node_reaches.setdefault(cur, set()).add(p)
+                for pred in G.predecessors(cur):
+                    if pred not in visited_p:
+                        visited_p.add(pred)
+                        bfs_q.append(pred)
+
+        # Conduit-network nodes whose successors diverge to different
+        # important destinations.
+        full_branch_junctions: set = set()
+        for n in conduit_node_set:
+            succs = list(G.successors(n))
+            if len(succs) < 2:
+                continue
+            ref = frozenset(node_reaches.get(succs[0], ()))
+            for s in succs[1:]:
+                if frozenset(node_reaches.get(s, ())) != ref:
+                    full_branch_junctions.add(n)
+                    break
+
+        # ── Build important set and compress ─────────────────────────────
+        important = {
+            n for n in G.nodes
+            if NetworkDrawer._isImportant(
+                n, nodes, G_conduit, conduit_node_set, full_branch_junctions
+            )
+        }
 
         compressed_conduits = NetworkDrawer._traceCompressedEdges(G, important, conduits)
+        compressed_conduits = NetworkDrawer._pruneSourceManholes(compressed_conduits, nodes)
         compressed_nodes    = NetworkDrawer._filterConnectedNodes(nodes, compressed_conduits)
 
         print(f"--- COMPRESSION: {len(nodes)} nodes → {len(compressed_nodes)}, "
@@ -556,12 +832,68 @@ class NetworkDrawer:
         return compressed_conduits, compressed_nodes
 
     @staticmethod
-    def _isImportant(node_id, nodes, monitor_ids):
-        """A node is important if it is a monitor or is not a plain manhole."""
-        if str(node_id) in monitor_ids:
-            return True
+    def _isImportant(node_id, nodes, G_conduit, conduit_node_set,
+                     full_branch_junctions):
+        """
+        Return True when the node must be kept in the compressed schematic.
+
+        Rule 1 — Always keep: flowmonitor, outfall, storage.
+
+        Rule 2 — Virtual / unknown-type nodes (type != "manhole") are never
+                  junctions and are never kept by rules 3a/3b.  This covers
+                  MOD1/MOD2 nodes (type="" if absent from the nodes CSV, or
+                  type="manhole" but absent from conduit_node_set).
+
+        Rule 3a — Conduit merge junction: manhole in conduit_node_set with
+                   in_degree > 1 in G_conduit (plain pipes only).  Two or
+                   more separate conduit paths converging at this node IS
+                   hydraulically meaningful and must be shown.
+
+                   Out-degree branching is deliberately NOT checked here.
+                   Rule 3b (full_branch_junctions) handles ALL branch cases
+                   via reachability.  Using out_degree > 1 as a proxy for
+                   branching causes false positives: parallel conduit paths
+                   (e.g. main pipe + throttle bypass) whose branches both
+                   lead to the same downstream FM look like branches in
+                   G_conduit but should simply be collapsed.
+
+        Rule 3b — Branch-origin: manhole is a conduit-network node whose
+                   outgoing paths (in the full graph) lead to *different* sets
+                   of downstream important nodes (flowmonitor, outfall,
+                   storage).  Computed by backward reachability from every
+                   pre_important node through the full graph; a node qualifies
+                   iff at least two of its successors have different
+                   frozenset(reachable) values.
+
+                   Correctly keeps CSO entry manholes (e.g. SE44573906,
+                   where one branch reaches FM17 and another reaches outfall
+                   SE44574901 — different pre_important sets) while collapsing
+                   inline throttle nodes (e.g. SE46552504, whose orifice
+                   bypass re-merges at the same downstream manhole and
+                   therefore all paths reach the same FM).
+        """
         data = nodes.get(node_id) or nodes.get(str(node_id), {})
-        return str(data.get("type", "")).strip().lower() != "manhole"
+        node_type = str(data.get("type", "")).strip().lower()
+
+        # Rule 1
+        if node_type in ("flowmonitor", "outfall", "storage"):
+            return True
+
+        # Rule 2
+        if node_type != "manhole":
+            return False
+
+        # Rule 3a — true merge junction only (conduit in_degree > 1)
+        # Branch detection is handled entirely by rule 3b (full_branch_junctions).
+        if node_id in conduit_node_set:
+            if G_conduit.in_degree(node_id) > 1:
+                return True
+
+        # Rule 3b
+        if node_id in full_branch_junctions:
+            return True
+
+        return False
 
     @staticmethod
     def _traceCompressedEdges(G, important, conduits):
@@ -617,6 +949,39 @@ class NetworkDrawer:
                 frontier = next_frontier
 
         return compressed
+
+    @staticmethod
+    def _pruneSourceManholes(compressed_conduits, nodes):
+        """
+        Iteratively remove manhole nodes that have no incoming edge in the
+        compressed graph.  These upstream dead-ends have no monitored context
+        above them, so showing them implies false network coverage.
+
+        Flow monitors and non-manhole nodes (outfalls, storage …) are always
+        preserved regardless of their incoming-edge count.
+        """
+        while True:
+            in_count = {}
+            for c in compressed_conduits:
+                ds = c["downstream"]
+                in_count[ds] = in_count.get(ds, 0) + 1
+
+            keep = []
+            pruned_any = False
+            for c in compressed_conduits:
+                up = c["upstream"]
+                up_data = nodes.get(up) or nodes.get(str(up), {})
+                up_type = str(up_data.get("type", "")).strip().lower()
+                if up_type == "manhole" and in_count.get(up, 0) == 0:
+                    pruned_any = True
+                else:
+                    keep.append(c)
+
+            compressed_conduits = keep
+            if not pruned_any:
+                break
+
+        return compressed_conduits
 
     @staticmethod
     def _filterConnectedNodes(nodes, compressed_conduits):
